@@ -118,10 +118,20 @@ export class BacktestEngine {
                 );
                 state.lastDonchian = donchianRes;
 
-                // Update Stop Loss for active position (Mid-Line Trailing)
+                // Update Stop Loss for active position (Ratchet Trailing Logic)
                 const pos = this.posManager.getPosition(symbol);
                 if (pos && donchianRes) {
-                    pos.stopLoss = donchianRes.middle;
+                    if (pos.side === 'LONG') {
+                        // Для лонга подтягиваем стоп только вверх
+                        if (donchianRes.middle > pos.stopLoss) {
+                            pos.stopLoss = donchianRes.middle;
+                        }
+                    } else {
+                        // Для шорта подтягиваем стоп только вниз
+                        if (donchianRes.middle < pos.stopLoss) {
+                            pos.stopLoss = donchianRes.middle;
+                        }
+                    }
                 }
 
                 if (isWarmup) {
