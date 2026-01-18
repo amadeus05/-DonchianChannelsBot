@@ -4,68 +4,85 @@ export interface StrategyDecision {
     action: 'OPEN_LONG' | 'OPEN_SHORT' | 'CLOSE' | 'FLIP_TO_LONG' | 'FLIP_TO_SHORT' | 'HOLD';
     timestamp: number;
     price: number;
+    stopLossPrice?: number;
+    takeProfitPrice?: number;
     reason?: string;
 }
 
 /**
- * StrategyEngine - Orchestrates the trading logic for both entries and exits.
+ * StrategyEngine - Optimized for Larry Williams Donchian Strategy.
  */
 export class StrategyEngine {
     /**
-     * Evaluates the current market state and decides on a strategy action.
-     * 
-     * @param context The consolidated market/indicator state.
-     * @returns A strategy decision.
+     * Evaluates the current market state based on:
+     * 1. Donchian Breakout (96)
+     * 2. LWTI (25,20) > 50 or < 50
+     * 3. Candle Color (Bullish/Bearish)
+     * 4. Volume > SMA(30)
      */
     evaluate(context: StrategyContext): StrategyDecision {
         const { currentCandle, indicators, position } = context;
+        const { donchian, lwti, volume } = indicators;
 
-        // 1. Prepare potential Entry Signals
-        const isUpperBreakout = currentCandle.close > indicators.donchian.upper;
-        const isLowerBreakout = currentCandle.close < indicators.donchian.lower;
-        const lwtiLong = indicators.lwti !== null && indicators.lwti > 50;
-        const lwtiShort = indicators.lwti !== null && indicators.lwti < 50;
-        const htfUp = indicators.htfTrend.trend === 'UP';
-        const htfDown = indicators.htfTrend.trend === 'DOWN';
-        const volumeOk = indicators.volume.isSpiked;
+        // Condition 1: Candle Color
+        const isBullish = currentCandle.close > currentCandle.open;
+        const isBearish = currentCandle.close < currentCandle.open;
 
-        const longSignal = isUpperBreakout && lwtiLong && htfUp && volumeOk === true;
-        const shortSignal = isLowerBreakout && lwtiShort && htfDown && volumeOk === true;
+        // Condition 2: LWTI Confluence
+        const lwtiLong = lwti !== null && lwti > 50;
+        const lwtiShort = lwti !== null && lwti < 50;
 
-        // 2. Handle Existing Position
+        // Condition 3: Volume Spike (Above average)
+        const highVolume = volume.isSpiked || false; // Using isSpiked which now maps to isHighVolume
+
+        // Rule: Entry on breakout + color + lwti + vol
+        const longSignal = currentCandle.close >= donchian.upper && isBullish && lwtiLong && highVolume;
+        const shortSignal = currentCandle.close <= donchian.lower && isBearish && lwtiShort && highVolume;
+
+        // Handle Exit logic for existing position (Dynamic SL is handled by Engine loop, but we decide FLIP here)
         if (position) {
             if (position.side === 'LONG') {
-                // FLIP Check: Reverse to Short if short conditions met
-                if (shortSignal) return { action: 'FLIP_TO_SHORT', timestamp: currentCandle.timestamp, price: currentCandle.close, reason: 'FLIP' };
+                if (shortSignal) return this.createDecision('FLIP_TO_SHORT', context);
 
-                // EXIT Check: Stop Loss (Opposite Donchian)
-                if (currentCandle.close < indicators.donchian.lower) {
-                    return { action: 'CLOSE', timestamp: currentCandle.timestamp, price: currentCandle.close, reason: 'DONCHIAN_SL' };
-                }
-
-                // EXIT Check: Fixed TP logic (Example: 2x risk or fixed target - placeholder logic can be added here)
+                // Manual SL/TP triggers are handled by BacktestEngine efficiently
             } else {
-                // FLIP Check: Reverse to Long if long conditions met
-                if (longSignal) return { action: 'FLIP_TO_LONG', timestamp: currentCandle.timestamp, price: currentCandle.close, reason: 'FLIP' };
-
-                // EXIT Check: Stop Loss (Opposite Donchian)
-                if (currentCandle.close > indicators.donchian.upper) {
-                    return { action: 'CLOSE', timestamp: currentCandle.timestamp, price: currentCandle.close, reason: 'DONCHIAN_SL' };
-                }
+                if (longSignal) return this.createDecision('FLIP_TO_LONG', context);
             }
-
             return { action: 'HOLD', timestamp: currentCandle.timestamp, price: currentCandle.close };
         }
 
-        // 3. Evaluate New Entries
-        if (longSignal) {
-            return { action: 'OPEN_LONG', timestamp: currentCandle.timestamp, price: currentCandle.close, reason: 'ENTRY' };
-        }
-
-        if (shortSignal) {
-            return { action: 'OPEN_SHORT', timestamp: currentCandle.timestamp, price: currentCandle.close, reason: 'ENTRY' };
-        }
+        // New Entries
+        if (longSignal) return this.createDecision('OPEN_LONG', context);
+        if (shortSignal) return this.createDecision('OPEN_SHORT', context);
 
         return { action: 'HOLD', timestamp: currentCandle.timestamp, price: currentCandle.close };
+    }
+
+    private createDecision(action: StrategyDecision['action'], context: StrategyContext): StrategyDecision {
+        const { currentCandle, indicators } = context;
+        const { donchian } = indicators;
+        const entryPrice = currentCandle.close;
+
+        let sl = 0;
+        let tp = 0;
+
+        if (action.includes('LONG')) {
+            sl = donchian.middle;
+            const risk = entryPrice - sl;
+            tp = entryPrice + (risk * 2);
+        } else if (action.includes('SHORT')) {
+            sl = donchian.middle;
+            const risk = sl - entryPrice;
+            tp = entryPrice - (risk * 2);
+        }
+
+        return {
+            action,
+            timestamp: currentCandle.timestamp,
+            price: entryPrice,
+            stopLossPrice: sl,
+            takeProfitPrice: tp,
+            reason: action.includes('FLIP') ? 'REVERSE' : 'LARRY_V2'
+        };
     }
 }

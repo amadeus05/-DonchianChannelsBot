@@ -8,7 +8,7 @@ import { PositionManager } from '../trading/PositionManager';
 import { AppConfig } from '../../../domain/config';
 
 /**
- * BacktestEngine - High-fidelity market emulator.
+ * BacktestEngine - Optimized for Larry Williams Dynamic DC Strategy.
  */
 export class BacktestEngine {
     private strategy = new StrategyEngine();
@@ -36,7 +36,7 @@ export class BacktestEngine {
             this.indicators.set(symbol, {
                 lwti: new LWTIIndicator(this.config.indicators.lwti.period, this.config.indicators.lwti.smoothing),
                 htf: new HTFTrendFilter(this.config.indicators.htfTrend.timeframeMs, this.config.indicators.htfTrend.maPeriod),
-                vol: new VolumeFilter(this.config.indicators.volume.period, this.config.indicators.volume.multiplier),
+                vol: new VolumeFilter(this.config.indicators.volume.period),
                 lastDonchian: null
             });
             this.pendingActions.set(symbol, null);
@@ -61,14 +61,14 @@ export class BacktestEngine {
             const entries = timebuckets.get(ts)!;
             const isWarmup = ts < tradingStartTimestamp;
 
-            // PHASE 1: EXECUTION (Only if not warmup)
+            // PHASE 1: EXECUTION
             if (!isWarmup) {
                 for (const entry of entries) {
-                    this.processPending(entry.symbol, entry.candle);
+                    this.executeMarketPulse(entry.symbol, entry.candle);
                 }
             }
 
-            // PHASE 2: INDICATOR UPDATE (Always)
+            // PHASE 2: INDICATOR UPDATE
             for (const entry of entries) {
                 const { symbol, candle } = entry;
                 const state = this.indicators.get(symbol)!;
@@ -88,14 +88,19 @@ export class BacktestEngine {
 
                 const lwtiVal = state.lwti.last();
                 const htfRes = state.htf.last();
-                const volOk = state.vol.isSpike();
 
-                const lookback = this.config.indicators.donchianPeriod + 2; // Fixed window for O(N)
+                const lookback = this.config.indicators.donchianPeriod + 2;
                 const donchianRes = DonchianChannel.last(
                     history.slice(Math.max(0, currentIdx - lookback), currentIdx + 1),
                     this.config.indicators.donchianPeriod
                 );
-                state.lastDonchian = donchianRes; // Store for Phase 1 of next tick
+                state.lastDonchian = donchianRes;
+
+                // Update Stop Loss for active position (Mid-Line Trailing)
+                const pos = this.posManager.getPosition(symbol);
+                if (pos && donchianRes) {
+                    pos.stopLoss = donchianRes.middle;
+                }
 
                 if (isWarmup) {
                     currentIndices.set(symbol, currentIdx + 1);
@@ -111,17 +116,17 @@ export class BacktestEngine {
                     symbol,
                     timeframe: this.config.timeframe,
                     currentCandle: candle,
-                    history: history.slice(Math.max(0, currentIdx - 50), currentIdx + 1), // O(N) fixed window
+                    history: history.slice(Math.max(0, currentIdx - 50), currentIdx + 1),
                     indicators: {
                         donchian: donchianRes,
                         lwti: lwtiVal,
                         htfTrend: htfRes,
                         volume: {
-                            isSpiked: volOk,
+                            isSpiked: state.vol.isHighVolume(),
                             ratio: state.vol.getRatio(candle) || 0
                         }
                     },
-                    position: this.posManager.getPosition(symbol),
+                    position: pos,
                     accountBalance: pulseBalance
                 };
 
@@ -138,79 +143,76 @@ export class BacktestEngine {
         return this.generateReport();
     }
 
-    private processPending(symbol: string, candle: Candle) {
+    private executeMarketPulse(symbol: string, candle: Candle) {
+        // 1. Check Intraday SL/TP
+        const pos = this.posManager.getPosition(symbol);
+        if (pos) {
+            if (pos.side === 'LONG') {
+                if (candle.low <= pos.stopLoss) {
+                    this.closePosition(symbol, candle, pos.stopLoss, 'STOP_LOSS');
+                } else if (candle.high >= pos.takeProfit) {
+                    this.closePosition(symbol, candle, pos.takeProfit, 'TAKE_PROFIT');
+                }
+            } else {
+                if (candle.high >= pos.stopLoss) {
+                    this.closePosition(symbol, candle, pos.stopLoss, 'STOP_LOSS');
+                } else if (candle.low <= pos.takeProfit) {
+                    this.closePosition(symbol, candle, pos.takeProfit, 'TAKE_PROFIT');
+                }
+            }
+        }
+
+        // 2. Process Pending Strategy Actions (Market Entry/Flip)
         const pending = this.pendingActions.get(symbol);
         if (!pending) return;
 
         const currentPrice = candle.open;
         const slippage = currentPrice * this.config.execution.slippage;
-        const state = this.indicators.get(symbol)!;
-
-        // Determine stop price from Donchian Channel finalized in previous tick
-        if (!state.lastDonchian) {
-            this.pendingActions.set(symbol, null);
-            return;
-        }
 
         if (pending.action === 'OPEN_LONG' || pending.action === 'FLIP_TO_LONG') {
-            this.closePosition(symbol, candle, currentPrice - slippage);
-            const stopPrice = state.lastDonchian.lower;
-            const quantity = this.calculatePositionSize(this.balance, currentPrice + slippage, stopPrice, 'LONG');
-            if (quantity > 0) {
-                this.openPosition(symbol, 'LONG', candle, currentPrice + slippage, quantity, stopPrice);
-            }
+            this.closePosition(symbol, candle, currentPrice - slippage, 'FLIP');
+            this.openPosition(symbol, 'LONG', candle, currentPrice + slippage, pending.stopLossPrice || 0, pending.takeProfitPrice || 0);
         } else if (pending.action === 'OPEN_SHORT' || pending.action === 'FLIP_TO_SHORT') {
-            this.closePosition(symbol, candle, currentPrice + slippage);
-            const stopPrice = state.lastDonchian.upper;
-            const quantity = this.calculatePositionSize(this.balance, currentPrice - slippage, stopPrice, 'SHORT');
-            if (quantity > 0) {
-                this.openPosition(symbol, 'SHORT', candle, currentPrice - slippage, quantity, stopPrice);
-            }
+            this.closePosition(symbol, candle, currentPrice + slippage, 'FLIP');
+            this.openPosition(symbol, 'SHORT', candle, currentPrice - slippage, pending.stopLossPrice || 0, pending.takeProfitPrice || 0);
         } else if (pending.action === 'CLOSE') {
             const exitPrice = (this.posManager.getPosition(symbol)?.side === 'LONG')
                 ? currentPrice - slippage
                 : currentPrice + slippage;
-            this.closePosition(symbol, candle, exitPrice);
+            this.closePosition(symbol, candle, exitPrice, 'STRATEGY');
         }
 
         this.pendingActions.set(symbol, null);
     }
 
-    private calculatePositionSize(equity: number, entryPrice: number, stopPrice: number, side: 'LONG' | 'SHORT'): number {
-        const riskAmount = equity * (this.config.risk.riskPerTradePercent / 100);
-        const stopDistance = Math.abs(entryPrice - stopPrice);
+    private openPosition(symbol: string, side: 'LONG' | 'SHORT', candle: Candle, entryPrice: number, stopLoss: number, takeProfit: number) {
+        // Risk-based sizing
+        const riskPerTrade = this.balance * (this.config.risk.riskPerTradePercent / 100);
+        const stopDistance = Math.abs(entryPrice - stopLoss);
 
-        if (stopDistance <= 0) {
-            console.warn(`[Risk] Invalid stop distance for ${side} entry: dist=${stopDistance}`);
-            return 0;
-        }
+        if (stopDistance <= 0) return;
 
-        const positionNotional = riskAmount / stopDistance;
-        const quantity = positionNotional * (this.config.risk.defaultLeverage || 1);
+        // Position Size = Risk / Distance
+        const quantity = (riskPerTrade / stopDistance) * this.config.risk.defaultLeverage;
 
-        return quantity;
-    }
-
-    private openPosition(symbol: string, side: 'LONG' | 'SHORT', candle: Candle, price: number, quantity: number, stopLoss: number) {
-        const commission = (price * quantity) * this.config.execution.commission;
+        const commission = (entryPrice * quantity) * this.config.execution.commission;
         this.balance -= commission;
-        this.posManager.open(symbol, side, price, quantity, this.config.risk.defaultLeverage, candle.timestamp, stopLoss);
+
+        this.posManager.open(symbol, side, entryPrice, quantity, this.config.risk.defaultLeverage, candle.timestamp, stopLoss, takeProfit);
     }
 
-    private closePosition(symbol: string, candle: Candle, price: number) {
+    private closePosition(symbol: string, candle: Candle, price: number, reason: string) {
         const result = this.posManager.close(symbol, 999999);
         if (!result) return;
 
         const { position: pos, closedQuantity: quantity } = result;
-        const entryFee = (pos.entryPrice * quantity) * this.config.execution.commission;
         const exitFee = (price * quantity) * this.config.execution.commission;
-        const totalFees = entryFee + exitFee;
 
         const grossPnl = pos.side === 'LONG'
             ? (price - pos.entryPrice) * quantity
             : (pos.entryPrice - price) * quantity;
 
-        const netPnl = grossPnl - totalFees;
+        const netPnl = grossPnl - exitFee;
         this.balance += grossPnl - exitFee;
 
         this.trades.push({
@@ -223,10 +225,10 @@ export class BacktestEngine {
             pnl: netPnl,
             pnlPercentage: (netPnl / (pos.entryPrice * pos.quantity)) * 100,
             leverage: pos.leverage,
-            fees: totalFees,
+            fees: (pos.entryPrice * quantity * this.config.execution.commission) + exitFee,
             entryTime: pos.entryTime,
             exitTime: candle.timestamp,
-            exitReason: 'MANUAL'
+            exitReason: reason as any
         });
     }
 

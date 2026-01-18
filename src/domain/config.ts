@@ -28,6 +28,7 @@ export interface RiskConfig {
     initialBalance: number;
     riskPerTradePercent: number;
     defaultLeverage: number;
+    rewardToRiskRatio: number;
 }
 
 export interface BacktestConfig {
@@ -50,15 +51,18 @@ export interface AppConfig {
  * Can be overridden by environment variables or database settings.
  */
 export const DEFAULT_CONFIG: AppConfig = {
-    symbols: ['BTCUSDT',
-        // 'ETHUSDT', 'BNBUSDT', 'SOLUSDT'
+    symbols: [
+        // 'BTCUSDT',
+        // 'ETHUSDT', 
+        // 'BNBUSDT', 
+        'SOLUSDT'
     ],
     timeframe: '5m',
     indicators: {
-        donchianPeriod: 20,
+        donchianPeriod: 96,
         lwti: {
             period: 25,
-            smoothing: 8
+            smoothing: 20
         },
         htfTrend: {
             timeframe: '1h',
@@ -66,7 +70,7 @@ export const DEFAULT_CONFIG: AppConfig = {
             maPeriod: 20
         },
         volume: {
-            period: 20,
+            period: 30,
             multiplier: 1.3
         }
     },
@@ -75,9 +79,10 @@ export const DEFAULT_CONFIG: AppConfig = {
         slippage: 0.0002
     },
     risk: {
-        initialBalance: 10000,
+        initialBalance: 100,
         riskPerTradePercent: 1.0,
-        defaultLeverage: 1
+        defaultLeverage: 3,
+        rewardToRiskRatio: 2
     },
     backtest: {
         startDate: '2025-01-01 00:00:00',
