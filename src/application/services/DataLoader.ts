@@ -21,41 +21,44 @@ export class DataLoader {
         symbol: string,
         timeframe: string,
         startTime: number,
-        endTime: number = Date.now(),
+        endTime: number,
         warmupCandles: number = 0,
         targetTable: string = 'candles'
     ): Promise<Candle[]> {
         const timeframeMs = this.parseTimeframe(timeframe);
-        const adjustedStart = startTime - (warmupCandles * timeframeMs);
+        const fetchStartTime = startTime - (warmupCandles * timeframeMs);
 
-        // 1. Check cached range
-        const cached = this.db.getCandles(symbol, timeframe, adjustedStart, endTime, targetTable);
+        let cursor = fetchStartTime;
         const lastCached = this.db.getLastCandleTimestamp(symbol, timeframe, targetTable);
 
-        let fetchStart = adjustedStart;
-        if (lastCached && lastCached >= adjustedStart) {
-            fetchStart = lastCached + timeframeMs;
+        // Optimization: If cache has data beyond fetchStartTime, start from there
+        if (lastCached && lastCached >= fetchStartTime) {
+            cursor = lastCached + timeframeMs;
         }
 
-        if (fetchStart < endTime - timeframeMs) {
-            console.log(`[DataLoader] Syncing ${symbol} ${timeframe} to ${targetTable} from ${new Date(fetchStart).toISOString()}...`);
+        while (cursor < endTime - timeframeMs) {
+            console.log(`[DataLoader] Syncing ${symbol} ${timeframe} from ${new Date(cursor).toISOString()}...`);
 
-            let currentStart = fetchStart;
-            while (currentStart < endTime) {
-                const fetched = await this.exchange.fetchCandles(symbol, timeframe, currentStart);
-                if (fetched.length === 0) break;
+            const fetched = await this.exchange.fetchCandles(symbol, timeframe, cursor, 1000);
+            if (fetched.length === 0) break;
 
-                if (fetched.length > 0) {
-                    this.db.saveCandles(symbol, timeframe, fetched, targetTable);
-                }
-                currentStart = fetched[fetched.length - 1].timestamp + timeframeMs;
-
-                // Anti-rate limit delay
-                await new Promise(resolve => setTimeout(resolve, 100));
+            // Gap Detection
+            if (fetched[0].timestamp > cursor) {
+                const gapSize = Math.floor((fetched[0].timestamp - cursor) / timeframeMs);
+                console.warn(`[DataLoader] GAP DETECTED in ${symbol}: ${gapSize} candles missing at ${new Date(cursor).toISOString()}`);
             }
+
+            this.db.saveCandles(symbol, timeframe, fetched, targetTable);
+
+            // Advance cursor
+            cursor = fetched[fetched.length - 1].timestamp + timeframeMs;
+
+            // Anti-rate limit delay
+            await new Promise(resolve => setTimeout(resolve, 150));
         }
 
-        return this.db.getCandles(symbol, timeframe, adjustedStart, endTime, targetTable);
+        // Return the full range from DB
+        return this.db.getCandles(symbol, timeframe, fetchStartTime, endTime, targetTable);
     }
 
     private parseTimeframe(tf: string): number {

@@ -31,7 +31,7 @@ export class BacktestEngine {
         this.equityCurve.push({ timestamp: 0, balance: config.risk.initialBalance });
     }
 
-    async run(dataMap: Map<string, Candle[]>): Promise<BacktestReport> {
+    async run(dataMap: Map<string, Candle[]>, tradingStartTimestamp: number): Promise<BacktestReport> {
         for (const symbol of this.config.symbols) {
             this.indicators.set(symbol, {
                 lwti: new LWTIIndicator(this.config.indicators.lwti.period, this.config.indicators.lwti.smoothing),
@@ -59,13 +59,16 @@ export class BacktestEngine {
 
         for (const ts of sortedTimestamps) {
             const entries = timebuckets.get(ts)!;
+            const isWarmup = ts < tradingStartTimestamp;
 
-            // PHASE 1: EXECUTION
-            for (const entry of entries) {
-                this.processPending(entry.symbol, entry.candle);
+            // PHASE 1: EXECUTION (Only if not warmup)
+            if (!isWarmup) {
+                for (const entry of entries) {
+                    this.processPending(entry.symbol, entry.candle);
+                }
             }
 
-            // PHASE 2: INDICATOR UPDATE
+            // PHASE 2: INDICATOR UPDATE (Always)
             for (const entry of entries) {
                 const { symbol, candle } = entry;
                 const state = this.indicators.get(symbol)!;
@@ -89,6 +92,11 @@ export class BacktestEngine {
 
                 const donchianRes = DonchianChannel.last(history.slice(0, currentIdx + 1), this.config.indicators.donchianPeriod);
                 state.lastDonchian = donchianRes; // Store for Phase 1 of next tick
+
+                if (isWarmup) {
+                    currentIndices.set(symbol, currentIdx + 1);
+                    continue;
+                }
 
                 if (!donchianRes || lwtiVal === null) {
                     currentIndices.set(symbol, currentIdx + 1);

@@ -4,7 +4,7 @@
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "backtest": "ts-node src/application/runners/backtestRunner.ts"
+    "backtest": "ts-node src/scripts/RunBacktest.ts"
   },
   "keywords": [],
   "author": "",

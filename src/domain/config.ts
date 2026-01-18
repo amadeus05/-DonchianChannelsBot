@@ -30,12 +30,19 @@ export interface RiskConfig {
     defaultLeverage: number;
 }
 
+export interface BacktestConfig {
+    startDate: string; // 'YYYY-MM-DD HH:mm:ss'
+    endDate: string;
+    warmupCandles: number;
+}
+
 export interface AppConfig {
     symbols: string[];
     timeframe: string;
     indicators: IndicatorConfig;
     execution: ExecutionConfig;
     risk: RiskConfig;
+    backtest: BacktestConfig;
 }
 
 /**
@@ -43,7 +50,9 @@ export interface AppConfig {
  * Can be overridden by environment variables or database settings.
  */
 export const DEFAULT_CONFIG: AppConfig = {
-    symbols: ['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT'],
+    symbols: ['BTCUSDT',
+        // 'ETHUSDT', 'BNBUSDT', 'SOLUSDT'
+    ],
     timeframe: '5m',
     indicators: {
         donchianPeriod: 20,
@@ -69,5 +78,10 @@ export const DEFAULT_CONFIG: AppConfig = {
         initialBalance: 10000,
         riskPerTradePercent: 1.0,
         defaultLeverage: 1
+    },
+    backtest: {
+        startDate: '2025-01-01 00:00:00',
+        endDate: '2026-01-01 23:59:59',
+        warmupCandles: 200
     }
 };
