@@ -7,6 +7,11 @@ export interface StrategyDecision {
     stopLossPrice?: number;
     takeProfitPrice?: number;
     reason?: string;
+    indicators?: {
+        isBullish: boolean;
+        lwti: number | null;
+        volStatus: string;
+    };
 }
 
 /**
@@ -102,7 +107,12 @@ export class StrategyEngine {
             price: entryPrice,
             stopLossPrice: sl,
             takeProfitPrice: tp,
-            reason: action.includes('FLIP') ? 'REVERSE' : 'LARRY_V2'
+            reason: action.includes('FLIP') ? 'REVERSE' : 'BREAKOUT_LARRY',
+            indicators: {
+                isBullish: currentCandle.close > currentCandle.open,
+                lwti: indicators.lwti,
+                volStatus: indicators.volume.isSpiked ? 'High' : 'Normal'
+            }
         };
     }
 }

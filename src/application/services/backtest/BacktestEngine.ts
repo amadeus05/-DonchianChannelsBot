@@ -12,6 +12,15 @@ import { AppConfig } from '../../../domain/config';
 /**
  * BacktestEngine - Optimized for Larry Williams Dynamic DC Strategy.
  */
+const COLORS = {
+    RESET: "\x1b[0m",
+    GREEN: "\x1b[32m",
+    RED: "\x1b[31m",
+    CYAN: "\x1b[36m",
+    YELLOW: "\x1b[33m",
+    GRAY: "\x1b[90m"
+};
+
 export class BacktestEngine {
     private strategy = new StrategyEngine();
     private posManager = new PositionManager();
@@ -163,15 +172,15 @@ export class BacktestEngine {
         if (pos) {
             if (pos.side === 'LONG') {
                 if (candle.low <= pos.stopLoss) {
-                    this.closePosition(symbol, candle, pos.stopLoss, 'STOP_LOSS');
+                    this.closePosition(symbol, candle, pos.stopLoss, '❌ STOP_LOSS');
                 } else if (candle.high >= pos.takeProfit) {
-                    this.closePosition(symbol, candle, pos.takeProfit, 'TAKE_PROFIT');
+                    this.closePosition(symbol, candle, pos.takeProfit, '✅ TAKE_PROFIT');
                 }
             } else {
                 if (candle.high >= pos.stopLoss) {
-                    this.closePosition(symbol, candle, pos.stopLoss, 'STOP_LOSS');
+                    this.closePosition(symbol, candle, pos.stopLoss, '❌ STOP_LOSS');
                 } else if (candle.low <= pos.takeProfit) {
-                    this.closePosition(symbol, candle, pos.takeProfit, 'TAKE_PROFIT');
+                    this.closePosition(symbol, candle, pos.takeProfit, '✅ TAKE_PROFIT');
                 }
             }
         }
@@ -185,10 +194,10 @@ export class BacktestEngine {
 
         if (pending.action === 'OPEN_LONG' || pending.action === 'FLIP_TO_LONG') {
             this.closePosition(symbol, candle, currentPrice - slippage, 'FLIP');
-            this.openPosition(symbol, 'LONG', candle, currentPrice + slippage, pending.stopLossPrice || 0, pending.takeProfitPrice || 0);
+            this.openPosition(symbol, 'LONG', candle, currentPrice + slippage, pending);
         } else if (pending.action === 'OPEN_SHORT' || pending.action === 'FLIP_TO_SHORT') {
             this.closePosition(symbol, candle, currentPrice + slippage, 'FLIP');
-            this.openPosition(symbol, 'SHORT', candle, currentPrice - slippage, pending.stopLossPrice || 0, pending.takeProfitPrice || 0);
+            this.openPosition(symbol, 'SHORT', candle, currentPrice - slippage, pending);
         } else if (pending.action === 'CLOSE') {
             const exitPrice = (this.posManager.getPosition(symbol)?.side === 'LONG')
                 ? currentPrice - slippage
@@ -199,7 +208,10 @@ export class BacktestEngine {
         this.pendingActions.set(symbol, null);
     }
 
-    private openPosition(symbol: string, side: 'LONG' | 'SHORT', candle: Candle, entryPrice: number, stopLoss: number, takeProfit: number) {
+    private openPosition(symbol: string, side: 'LONG' | 'SHORT', candle: Candle, entryPrice: number, decision: StrategyDecision) {
+        const stopLoss = decision.stopLossPrice || 0;
+        const takeProfit = decision.takeProfitPrice || 0;
+
         // Risk-based sizing
         const riskPerTrade = this.balance * (this.config.risk.riskPerTradePercent / 100);
         const stopDistance = Math.abs(entryPrice - stopLoss);
@@ -213,6 +225,24 @@ export class BacktestEngine {
         this.balance -= commission;
 
         this.posManager.open(symbol, side, entryPrice, quantity, this.config.risk.defaultLeverage, candle.timestamp, stopLoss, takeProfit);
+
+        // Smart Log OPEN
+        const timeStr = new Date(candle.timestamp).toISOString().replace('T', ' ').substring(0, 16);
+        const color = side === 'LONG' ? COLORS.GREEN : COLORS.RED;
+        const ind = decision.indicators;
+        const indStr = ind ? `(${ind.isBullish ? 'Bullish' : 'Bearish'}), LWTI=${ind.lwti?.toFixed(1)} (${(ind.lwti || 0) > 50 ? 'Green' : 'Red'}), Vol=${ind.volStatus}` : 'N/A';
+
+        console.log(`${COLORS.GRAY}[⭐️ TRADE OPEN]${COLORS.RESET} ${color}${symbol} ${side}${COLORS.RESET} @ ${entryPrice.toFixed(2)}`);
+        console.log(`   Reason: ${decision.reason} | Time: ${timeStr}`);
+        console.log(`   Indicators: ${indStr}`);
+        console.log(`   Setup: SL=${stopLoss.toFixed(2)} (MidLine), TP=${takeProfit.toFixed(2)} (2R)`);
+    }
+
+    private formatDuration(ms: number): string {
+        const totalMinutes = Math.floor(ms / 60000);
+        const hours = Math.floor(totalMinutes / 60);
+        const minutes = totalMinutes % 60;
+        return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
     }
 
     private closePosition(symbol: string, candle: Candle, price: number, reason: string) {
@@ -227,7 +257,19 @@ export class BacktestEngine {
             : (pos.entryPrice - price) * quantity;
 
         const netPnl = grossPnl - exitFee;
+        const pnlPct = (netPnl / (pos.entryPrice * pos.quantity / pos.leverage)) * 100; // Adjusted for leverage-based margin if needed, but here simple pct
+        const pnlPctSimple = (netPnl / (pos.entryPrice * pos.quantity)) * 100;
+
         this.balance += grossPnl - exitFee;
+
+        // Smart Log CLOSE
+        const duration = this.formatDuration(candle.timestamp - pos.entryTime);
+        const pnlColor = netPnl >= 0 ? COLORS.GREEN : COLORS.RED;
+        const sideColor = pos.side === 'LONG' ? COLORS.GREEN : COLORS.RED;
+
+        console.log(`${COLORS.GRAY}[🏁 TRADE CLOSE]${COLORS.RESET} ${sideColor}${symbol} ${pos.side}${COLORS.RESET} @ ${price.toFixed(2)}`);
+        console.log(`   Reason: ${reason}`);
+        console.log(`   Result: ${pnlColor}${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(2)} USDT (${pnlPctSimple.toFixed(2)}%)${COLORS.RESET} | Duration: ${duration}\n`);
 
         this.trades.push({
             id: pos.id,
@@ -237,7 +279,7 @@ export class BacktestEngine {
             exitPrice: price,
             quantity: pos.quantity,
             pnl: netPnl,
-            pnlPercentage: (netPnl / (pos.entryPrice * pos.quantity)) * 100,
+            pnlPercentage: pnlPctSimple,
             leverage: pos.leverage,
             fees: (pos.entryPrice * quantity * this.config.execution.commission) + exitFee,
             entryTime: pos.entryTime,
