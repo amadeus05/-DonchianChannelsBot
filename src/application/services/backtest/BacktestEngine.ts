@@ -1,0 +1,283 @@
+import { Candle, StrategyContext, Position, TradeResult, BacktestReport, SymbolStats, EquityPoint } from '../../../domain/types';
+import { StrategyEngine, StrategyDecision } from '../strategy/StrategyEngine';
+import { DonchianChannel, DonchianResult } from '../../../domain/indicators/DonchianChannel';
+import { LWTIIndicator } from '../../../domain/indicators/LWTIIndicator';
+import { HTFTrendFilter } from '../../../domain/indicators/HTFTrendFilter';
+import { VolumeFilter } from '../../../domain/indicators/VolumeFilter';
+import { PositionManager } from '../trading/PositionManager';
+import { AppConfig } from '../../../domain/config';
+
+/**
+ * BacktestEngine - High-fidelity market emulator.
+ */
+export class BacktestEngine {
+    private strategy = new StrategyEngine();
+    private posManager = new PositionManager();
+    private indicators: Map<string, {
+        lwti: LWTIIndicator,
+        htf: HTFTrendFilter,
+        vol: VolumeFilter,
+        lastDonchian: DonchianResult | null
+    }> = new Map();
+
+    private pendingActions: Map<string, StrategyDecision | null> = new Map();
+
+    private balance: number;
+    private trades: TradeResult[] = [];
+    private equityCurve: EquityPoint[] = [];
+
+    constructor(private config: AppConfig) {
+        this.balance = config.risk.initialBalance;
+        this.equityCurve.push({ timestamp: 0, balance: config.risk.initialBalance });
+    }
+
+    async run(dataMap: Map<string, Candle[]>): Promise<BacktestReport> {
+        for (const symbol of this.config.symbols) {
+            this.indicators.set(symbol, {
+                lwti: new LWTIIndicator(this.config.indicators.lwti.period, this.config.indicators.lwti.smoothing),
+                htf: new HTFTrendFilter(this.config.indicators.htfTrend.timeframeMs, this.config.indicators.htfTrend.maPeriod),
+                vol: new VolumeFilter(this.config.indicators.volume.period, this.config.indicators.volume.multiplier),
+                lastDonchian: null
+            });
+            this.pendingActions.set(symbol, null);
+        }
+
+        const timebuckets = new Map<number, { symbol: string, candle: Candle }[]>();
+        for (const [symbol, candles] of dataMap) {
+            for (const candle of candles) {
+                const list = timebuckets.get(candle.timestamp) || [];
+                list.push({ symbol, candle });
+                timebuckets.set(candle.timestamp, list);
+            }
+        }
+
+        const sortedTimestamps = Array.from(timebuckets.keys()).sort((a, b) => a - b);
+        const currentIndices: Map<string, number> = new Map();
+        for (const symbol of this.config.symbols) {
+            currentIndices.set(symbol, 0);
+        }
+
+        for (const ts of sortedTimestamps) {
+            const entries = timebuckets.get(ts)!;
+
+            // PHASE 1: EXECUTION
+            for (const entry of entries) {
+                this.processPending(entry.symbol, entry.candle);
+            }
+
+            // PHASE 2: INDICATOR UPDATE
+            for (const entry of entries) {
+                const { symbol, candle } = entry;
+                const state = this.indicators.get(symbol)!;
+                state.lwti.update(candle);
+                state.htf.update(candle);
+                state.vol.update(candle);
+            }
+
+            // PHASE 3: STRATEGY EVALUATION
+            const pulseBalance = this.balance;
+
+            for (const entry of entries) {
+                const { symbol, candle } = entry;
+                const state = this.indicators.get(symbol)!;
+                const history = dataMap.get(symbol)!;
+                const currentIdx = currentIndices.get(symbol)!;
+
+                const lwtiVal = state.lwti.last();
+                const htfRes = state.htf.last();
+                const volOk = state.vol.isSpike();
+
+                const donchianRes = DonchianChannel.last(history.slice(0, currentIdx + 1), this.config.indicators.donchianPeriod);
+                state.lastDonchian = donchianRes; // Store for Phase 1 of next tick
+
+                if (!donchianRes || lwtiVal === null) {
+                    currentIndices.set(symbol, currentIdx + 1);
+                    continue;
+                }
+
+                const context: StrategyContext = {
+                    symbol,
+                    timeframe: this.config.timeframe,
+                    currentCandle: candle,
+                    history: history.slice(Math.max(0, currentIdx - 100), currentIdx + 1),
+                    indicators: {
+                        donchian: donchianRes,
+                        lwti: lwtiVal,
+                        htfTrend: htfRes,
+                        volume: {
+                            isSpiked: volOk,
+                            ratio: state.vol.getRatio(candle) || 0
+                        }
+                    },
+                    position: this.posManager.getPosition(symbol),
+                    accountBalance: pulseBalance
+                };
+
+                const decision = this.strategy.evaluate(context);
+                if (decision.action !== 'HOLD') {
+                    this.pendingActions.set(symbol, decision);
+                }
+                currentIndices.set(symbol, currentIdx + 1);
+            }
+
+            this.equityCurve.push({ timestamp: ts, balance: this.balance });
+        }
+
+        return this.generateReport();
+    }
+
+    private processPending(symbol: string, candle: Candle) {
+        const pending = this.pendingActions.get(symbol);
+        if (!pending) return;
+
+        const currentPrice = candle.open;
+        const slippage = currentPrice * this.config.execution.slippage;
+        const state = this.indicators.get(symbol)!;
+
+        // Determine stop price from Donchian Channel finalized in previous tick
+        if (!state.lastDonchian) {
+            this.pendingActions.set(symbol, null);
+            return;
+        }
+
+        if (pending.action === 'OPEN_LONG' || pending.action === 'FLIP_TO_LONG') {
+            this.closePosition(symbol, candle, currentPrice - slippage);
+            const stopPrice = state.lastDonchian.lower;
+            const quantity = this.calculatePositionSize(this.balance, currentPrice + slippage, stopPrice, 'LONG');
+            if (quantity > 0) {
+                this.openPosition(symbol, 'LONG', candle, currentPrice + slippage, quantity, stopPrice);
+            }
+        } else if (pending.action === 'OPEN_SHORT' || pending.action === 'FLIP_TO_SHORT') {
+            this.closePosition(symbol, candle, currentPrice + slippage);
+            const stopPrice = state.lastDonchian.upper;
+            const quantity = this.calculatePositionSize(this.balance, currentPrice - slippage, stopPrice, 'SHORT');
+            if (quantity > 0) {
+                this.openPosition(symbol, 'SHORT', candle, currentPrice - slippage, quantity, stopPrice);
+            }
+        } else if (pending.action === 'CLOSE') {
+            const exitPrice = (this.posManager.getPosition(symbol)?.side === 'LONG')
+                ? currentPrice - slippage
+                : currentPrice + slippage;
+            this.closePosition(symbol, candle, exitPrice);
+        }
+
+        this.pendingActions.set(symbol, null);
+    }
+
+    private calculatePositionSize(equity: number, entryPrice: number, stopPrice: number, side: 'LONG' | 'SHORT'): number {
+        const riskAmount = equity * (this.config.risk.riskPerTradePercent / 100);
+        const stopDistance = Math.abs(entryPrice - stopPrice);
+
+        if (stopDistance <= 0) {
+            console.warn(`[Risk] Invalid stop distance for ${side} entry: dist=${stopDistance}`);
+            return 0;
+        }
+
+        const positionNotional = riskAmount / stopDistance;
+        const quantity = positionNotional * (this.config.risk.defaultLeverage || 1);
+
+        return quantity;
+    }
+
+    private openPosition(symbol: string, side: 'LONG' | 'SHORT', candle: Candle, price: number, quantity: number, stopLoss: number) {
+        const commission = (price * quantity) * this.config.execution.commission;
+        this.balance -= commission;
+        this.posManager.open(symbol, side, price, quantity, this.config.risk.defaultLeverage, candle.timestamp, stopLoss);
+    }
+
+    private closePosition(symbol: string, candle: Candle, price: number) {
+        const result = this.posManager.close(symbol, 999999);
+        if (!result) return;
+
+        const { position: pos, closedQuantity: quantity } = result;
+        const entryFee = (pos.entryPrice * quantity) * this.config.execution.commission;
+        const exitFee = (price * quantity) * this.config.execution.commission;
+        const totalFees = entryFee + exitFee;
+
+        const grossPnl = pos.side === 'LONG'
+            ? (price - pos.entryPrice) * quantity
+            : (pos.entryPrice - price) * quantity;
+
+        const netPnl = grossPnl - totalFees;
+        this.balance += grossPnl - exitFee;
+
+        this.trades.push({
+            id: pos.id,
+            symbol: pos.symbol,
+            side: pos.side,
+            entryPrice: pos.entryPrice,
+            exitPrice: price,
+            quantity: pos.quantity,
+            pnl: netPnl,
+            pnlPercentage: (netPnl / (pos.entryPrice * pos.quantity)) * 100,
+            leverage: pos.leverage,
+            fees: totalFees,
+            entryTime: pos.entryTime,
+            exitTime: candle.timestamp,
+            exitReason: 'MANUAL'
+        });
+    }
+
+    private generateReport(): BacktestReport {
+        const winRate = this.trades.length > 0
+            ? (this.trades.filter(t => t.pnl > 0).length / this.trades.length) * 100
+            : 0;
+
+        const totalFees = this.trades.reduce((sum, t) => sum + t.fees, 0);
+        const maxDrawdown = this.calculateMaxDrawdown();
+        const sharpeRatio = this.calculateSharpeRatio();
+
+        const symbolStats: Record<string, SymbolStats> = {};
+        for (const symbol of this.config.symbols) {
+            const symTrades = this.trades.filter(t => t.symbol === symbol);
+            const wins = symTrades.filter(t => t.pnl > 0).length;
+            const netPnl = symTrades.reduce((sum, t) => sum + t.pnl, 0);
+
+            symbolStats[symbol] = {
+                symbol,
+                trades: symTrades.length,
+                wins,
+                losses: symTrades.length - wins,
+                netPnl,
+                avgTrade: symTrades.length > 0 ? netPnl / symTrades.length : 0
+            };
+        }
+
+        return {
+            trades: this.trades,
+            finalBalance: this.balance,
+            totalPnl: this.balance - this.config.risk.initialBalance,
+            totalFees,
+            winRate,
+            maxDrawdown,
+            sharpeRatio,
+            symbolStats,
+            equityCurve: this.equityCurve
+        };
+    }
+
+    private calculateMaxDrawdown(): number {
+        let maxEquity = -Infinity;
+        let maxDD = 0;
+
+        for (const point of this.equityCurve) {
+            if (point.balance > maxEquity) {
+                maxEquity = point.balance;
+            }
+            const drawdown = (maxEquity - point.balance) / maxEquity * 100;
+            if (drawdown > maxDD) {
+                maxDD = drawdown;
+            }
+        }
+        return maxDD;
+    }
+
+    private calculateSharpeRatio(): number {
+        if (this.trades.length < 2) return 0;
+        const returns = this.trades.map(t => t.pnlPercentage / 100);
+        const avgReturn = returns.reduce((a, b) => a + b, 0) / returns.length;
+        const variance = returns.reduce((a, b) => a + Math.pow(b - avgReturn, 2), 0) / returns.length;
+        const stdDev = Math.sqrt(variance);
+        return stdDev === 0 ? 0 : (avgReturn / stdDev) * Math.sqrt(this.trades.length);
+    }
+}
