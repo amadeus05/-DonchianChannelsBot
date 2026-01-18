@@ -17,6 +17,13 @@ export interface IndicatorConfig {
         period: number;
         multiplier: number;
     };
+    supportResistance: {
+        lookbackCandles: number;
+        pivotLeftBars: number;
+        pivotRightBars: number;
+        zoneMergeThreshold: number;
+        avoidanceDistance: number;
+    };
 }
 
 export interface ExecutionConfig {
@@ -72,6 +79,13 @@ export const DEFAULT_CONFIG: AppConfig = {
         volume: {
             period: 30,
             multiplier: 1.3
+        },
+        supportResistance: {
+            lookbackCandles: 2400, // 100 days @ 1h
+            pivotLeftBars: 10,
+            pivotRightBars: 10,
+            zoneMergeThreshold: 0.005, // 0.5%
+            avoidanceDistance: 0.003   // 0.3%
         }
     },
     execution: {

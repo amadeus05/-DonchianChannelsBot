@@ -36,8 +36,28 @@ export class StrategyEngine {
         const highVolume = volume.isSpiked || false; // Using isSpiked which now maps to isHighVolume
 
         // Rule: Entry on breakout + color + lwti + vol
-        const longSignal = currentCandle.close >= donchian.upper && isBullish && lwtiLong && highVolume;
-        const shortSignal = currentCandle.close <= donchian.lower && isBearish && lwtiShort && highVolume;
+        let longSignal = currentCandle.close >= donchian.upper && isBullish && lwtiLong && highVolume;
+        let shortSignal = currentCandle.close <= donchian.lower && isBearish && lwtiShort && highVolume;
+
+        // Condition 4: Support & Resistance Filters
+        if (indicators.nearestLevels) {
+            const { resistance, support } = indicators.nearestLevels;
+            const avoidanceDist = 0.003; // Default 0.3% - we can get this from config via context if we pass it
+
+            if (longSignal && resistance) {
+                const distToRes = (resistance - currentCandle.close) / currentCandle.close;
+                if (distToRes < avoidanceDist) {
+                    longSignal = false; // Blocked by resistance
+                }
+            }
+
+            if (shortSignal && support) {
+                const distToSup = (currentCandle.close - support) / currentCandle.close;
+                if (distToSup < avoidanceDist) {
+                    shortSignal = false; // Blocked by support
+                }
+            }
+        }
 
         // Handle Exit logic for existing position (Dynamic SL is handled by Engine loop, but we decide FLIP here)
         if (position) {

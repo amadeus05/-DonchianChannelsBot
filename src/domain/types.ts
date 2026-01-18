@@ -74,6 +74,7 @@ export interface StrategyContext {
             isSpiked: boolean | null;
             ratio: number;
         };
+        nearestLevels?: { resistance: number | null, support: number | null };
     };
 
     // Trade State

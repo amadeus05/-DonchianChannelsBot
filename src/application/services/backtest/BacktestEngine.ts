@@ -1,4 +1,6 @@
 import { Candle, StrategyContext, Position, TradeResult, BacktestReport, SymbolStats, EquityPoint } from '../../../domain/types';
+import { SRLevelIndicator } from '../../../domain/indicators/SRLevelIndicator';
+import { HTFAggregator } from '../../../domain/indicators/HTFAggregator';
 import { StrategyEngine, StrategyDecision } from '../strategy/StrategyEngine';
 import { DonchianChannel, DonchianResult } from '../../../domain/indicators/DonchianChannel';
 import { LWTIIndicator } from '../../../domain/indicators/LWTIIndicator';
@@ -17,6 +19,8 @@ export class BacktestEngine {
         lwti: LWTIIndicator,
         htf: HTFTrendFilter,
         vol: VolumeFilter,
+        sr: SRLevelIndicator,
+        agg: HTFAggregator,
         lastDonchian: DonchianResult | null
     }> = new Map();
 
@@ -33,10 +37,13 @@ export class BacktestEngine {
 
     async run(dataMap: Map<string, Candle[]>, tradingStartTimestamp: number): Promise<BacktestReport> {
         for (const symbol of this.config.symbols) {
+            const srCfg = this.config.indicators.supportResistance;
             this.indicators.set(symbol, {
                 lwti: new LWTIIndicator(this.config.indicators.lwti.period, this.config.indicators.lwti.smoothing),
                 htf: new HTFTrendFilter(this.config.indicators.htfTrend.timeframeMs, this.config.indicators.htfTrend.maPeriod),
                 vol: new VolumeFilter(this.config.indicators.volume.period),
+                sr: new SRLevelIndicator(srCfg.lookbackCandles, srCfg.pivotLeftBars, srCfg.pivotRightBars, srCfg.zoneMergeThreshold),
+                agg: new HTFAggregator(3600000), // 1h
                 lastDonchian: null
             });
             this.pendingActions.set(symbol, null);
@@ -75,6 +82,12 @@ export class BacktestEngine {
                 state.lwti.update(candle);
                 state.htf.update(candle);
                 state.vol.update(candle);
+
+                // S/R Integration: Aggregate 1H and update SR indicator on close
+                const closed1h = state.agg.update(candle);
+                if (closed1h) {
+                    state.sr.update(closed1h);
+                }
             }
 
             // PHASE 3: STRATEGY EVALUATION
@@ -124,7 +137,8 @@ export class BacktestEngine {
                         volume: {
                             isSpiked: state.vol.isHighVolume(),
                             ratio: state.vol.getRatio(candle) || 0
-                        }
+                        },
+                        nearestLevels: state.sr.getNearestLevels(candle.close)
                     },
                     position: pos,
                     accountBalance: pulseBalance
