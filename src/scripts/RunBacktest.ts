@@ -64,8 +64,10 @@ async function run() {
 
     // 4. Execute Backtest
     console.log('[Runner] Starting Engine (with warmup)...');
+    const startTimeExecute = Date.now();
     const report = await engine.run(dataMap, startTs);
-    console.log('[Runner] Completed.');
+    const durationExecute = (Date.now() - startTimeExecute) / 1000;
+    console.log(`[Runner] Completed in ${durationExecute.toFixed(2)}s.`);
 
     // 5. Generate and Save Report
     const markdown = reporter.generateMarkdown(report);
@@ -79,7 +81,8 @@ async function run() {
     const losses = report.trades.length - wins;
 
     console.log('\n--- PERFORMANCE SUMMARY ---');
-    console.log(`Final Balance: ${report.finalBalance.toFixed(2)} USDT`);
+    console.log(`Execution Time: ${durationExecute.toFixed(2)}s`);
+    console.log(`Final Balance:  ${report.finalBalance.toFixed(2)} USDT`);
     console.log(`Total Trades:  ${report.trades.length} (W: ${wins} / L: ${losses})`);
     console.log(`Win Rate:      ${report.winRate.toFixed(2)}%`);
     console.log(`Total Fees:    ${report.totalFees.toFixed(2)} USDT`);

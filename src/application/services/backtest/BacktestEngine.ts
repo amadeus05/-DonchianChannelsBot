@@ -90,7 +90,11 @@ export class BacktestEngine {
                 const htfRes = state.htf.last();
                 const volOk = state.vol.isSpike();
 
-                const donchianRes = DonchianChannel.last(history.slice(0, currentIdx + 1), this.config.indicators.donchianPeriod);
+                const lookback = this.config.indicators.donchianPeriod + 2; // Fixed window for O(N)
+                const donchianRes = DonchianChannel.last(
+                    history.slice(Math.max(0, currentIdx - lookback), currentIdx + 1),
+                    this.config.indicators.donchianPeriod
+                );
                 state.lastDonchian = donchianRes; // Store for Phase 1 of next tick
 
                 if (isWarmup) {
@@ -107,7 +111,7 @@ export class BacktestEngine {
                     symbol,
                     timeframe: this.config.timeframe,
                     currentCandle: candle,
-                    history: history.slice(Math.max(0, currentIdx - 100), currentIdx + 1),
+                    history: history.slice(Math.max(0, currentIdx - 50), currentIdx + 1), // O(N) fixed window
                     indicators: {
                         donchian: donchianRes,
                         lwti: lwtiVal,
