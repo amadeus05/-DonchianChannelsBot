@@ -1,6 +1,12 @@
 /**
  * Standard OHLCV Candle data
  */
+export enum ImpulsePhase {
+    LONG = 'LONG',
+    SHORT = 'SHORT',
+    NONE = 'NONE'
+}
+
 export interface Candle {
     timestamp: number;
     open: number;
@@ -46,7 +52,6 @@ export interface Position {
     status: 'OPEN' | 'CLOSING' | 'CLOSED';
 }
 
-import { DonchianResult } from './indicators/DonchianChannel';
 import { HTFTrendResult } from './indicators/HTFTrendFilter';
 
 /**
@@ -63,12 +68,19 @@ export interface StrategyContext {
 
     // Market Data
     currentCandle: Candle;            // The latest finished bar
-    history: Candle[];                // Historical buffer for extra volatility/volume analysis
+    history: Candle[];                // Full historical buffer. Only indices [0..historyEndIndex] are valid for the current step.
+    historyEndIndex: number;          // Inclusive index of the last confirmed candle for this evaluation step.
 
     // Indicator States
     indicators: {
-        donchian: DonchianResult;       // Upper/Lower/Middle boundaries (excludes current candle)
-        lwti: number | null;            // Smoothed LWTI value
+        atr: number | null;
+        bb: { upper: number; middle: number; lower: number; width: number } | null;
+        adx: number | null;
+        volSMA: number | null;
+        htfTradable: boolean;           // HTF Market Regime status (1h)
+        isCompression: boolean;         // 15m Compression status
+        impulse: ImpulsePhase;          // 15m Impulse status
+        lwti: number | null;            // Smoothed LWTI value (legacy/optional)
         htfTrend: HTFTrendResult;       // 1h Trend (mapped to LTF timestamp)
         volume: {
             isSpiked: boolean | null;
@@ -79,6 +91,7 @@ export interface StrategyContext {
 
     // Trade State
     position: Position | null;        // Active trade info if exists
+    hasTradedToday: boolean;
     accountBalance: number;           // Current USDT balance for position sizing
 }
 
@@ -99,6 +112,50 @@ export interface TradeResult {
     entryTime: number;
     exitTime: number;
     exitReason: 'STOP_LOSS' | 'TAKE_PROFIT' | 'MANUAL' | 'LIQUIDATION';
+}
+
+export interface SignalDatasetRow {
+    signalId: string;
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    status: 'PENDING' | 'EXECUTED' | 'CANCELLED' | 'REJECTED' | 'CLOSED';
+    setupType: string;
+    signalTimestamp: number;
+    signalPrice: number;
+    entryTimestamp: number | null;
+    entryPrice: number | null;
+    exitTimestamp: number | null;
+    exitPrice: number | null;
+    exitReason: string | null;
+    htfTrend: 'UP' | 'DOWN' | 'NEUTRAL';
+    htfTradable: boolean;
+    isCompression: boolean;
+    impulse: ImpulsePhase;
+    atr: number | null;
+    atrPct: number | null;
+    adx: number | null;
+    bbWidth: number | null;
+    bbBreakDistanceAtr: number | null;
+    volumeRatio: number;
+    volumeSpike: boolean;
+    bodyToAtr: number | null;
+    supportDistancePct: number | null;
+    resistanceDistancePct: number | null;
+    stopPrice: number | null;
+    takeProfitPrice: number | null;
+    stopDistancePct: number | null;
+    targetDistancePct: number | null;
+    riskReward: number | null;
+    balanceAtSignal: number;
+    balanceBeforeEntry: number | null;
+    quantity: number | null;
+    fees: number | null;
+    pnl: number | null;
+    pnlPct: number | null;
+    holdingBars: number | null;
+    holdingMinutes: number | null;
+    realizedR: number | null;
+    rejectionReason: string | null;
 }
 
 /**
@@ -126,6 +183,7 @@ export interface EquityPoint {
  */
 export interface BacktestReport {
     trades: TradeResult[];
+    signalDataset: SignalDatasetRow[];
     finalBalance: number;
     totalPnl: number;
     totalFees: number;

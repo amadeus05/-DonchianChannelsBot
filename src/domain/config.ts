@@ -3,7 +3,6 @@
  */
 
 export interface IndicatorConfig {
-    donchianPeriod: number;
     lwti: {
         period: number;
         smoothing: number;
@@ -42,6 +41,10 @@ export interface BacktestConfig {
     startDate: string; // 'YYYY-MM-DD HH:mm:ss'
     endDate: string;
     warmupCandles: number;
+    logTradeEvents: boolean;
+    verboseTrades: boolean;
+    requirePullbackEntry: boolean;
+    exportSignalDataset: boolean;
 }
 
 export interface AppConfig {
@@ -59,14 +62,15 @@ export interface AppConfig {
  */
 export const DEFAULT_CONFIG: AppConfig = {
     symbols: [
-        // 'BTCUSDT',
-        // 'ETHUSDT', 
-        // 'BNBUSDT', 
-        'SOLUSDT'
+        'BTCUSDT',
+        'ETHUSDT', 
+        'BNBUSDT', 
+        'SOLUSDT',
+        'ATOMUSDT',
+        'SUIUSDT',
     ],
     timeframe: '5m',
     indicators: {
-        donchianPeriod: 96,
         lwti: {
             period: 25,
             smoothing: 20
@@ -101,6 +105,10 @@ export const DEFAULT_CONFIG: AppConfig = {
     backtest: {
         startDate: '2025-01-01 00:00:00',
         endDate: '2026-01-01 23:59:59',
-        warmupCandles: 200
+        warmupCandles: 200,
+        logTradeEvents: true,
+        verboseTrades: false,
+        requirePullbackEntry: false,
+        exportSignalDataset: true
     }
 };

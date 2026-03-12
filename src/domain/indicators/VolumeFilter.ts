@@ -7,11 +7,14 @@ import { Candle } from '../types';
 export class VolumeFilter {
     private volumes: number[] = [];
     private sum: number = 0;
+    private lastVolume: number | null = null;
 
     constructor(private period: number) { }
 
     update(candle: Candle) {
         if (!candle.isClosed) return;
+
+        this.lastVolume = candle.volume;
 
         this.volumes.push(candle.volume);
         this.sum += candle.volume;
@@ -26,12 +29,12 @@ export class VolumeFilter {
      * Returns true if current volume is above the simple moving average.
      */
     isHighVolume(): boolean {
-        if (this.volumes.length < this.period) return false;
+        if (this.volumes.length <= this.period || this.lastVolume === null) return false;
 
-        const sma = this.sum / this.period;
-        const current = this.volumes[this.volumes.length - 1];
+        const historicalSum = this.sum - this.lastVolume;
+        const sma = historicalSum / this.period;
 
-        return current > sma;
+        return this.lastVolume > sma;
     }
 
     /**
@@ -42,8 +45,11 @@ export class VolumeFilter {
     }
 
     getRatio(candle: Candle): number | null {
-        if (this.volumes.length < this.period) return null;
-        const sma = this.sum / this.period;
-        return candle.volume / sma;
+        if (this.volumes.length <= this.period || this.lastVolume === null) return null;
+
+        const historicalSum = this.sum - this.lastVolume;
+        const sma = historicalSum / this.period;
+
+        return sma === 0 ? null : candle.volume / sma;
     }
 }

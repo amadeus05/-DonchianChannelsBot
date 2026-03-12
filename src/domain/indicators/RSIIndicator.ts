@@ -57,6 +57,11 @@ export class RSIIndicator {
     }
 
     private calculateRSI(): number {
+        if (this.avgGain === 0 && this.avgLoss === 0) {
+            this.lastRsi = 50;
+            return this.lastRsi;
+        }
+
         if (this.avgLoss === 0) {
             this.lastRsi = 100;
         } else {

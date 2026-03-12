@@ -1,4 +1,5 @@
-import { StrategyContext } from '../../../domain/types';
+import { StrategyContext, ImpulsePhase, Candle } from '../../../domain/types';
+import { calculateRiskLevels } from '../../../domain/indicators/QuantIndicators';
 
 export interface StrategyDecision {
     action: 'OPEN_LONG' | 'OPEN_SHORT' | 'CLOSE' | 'FLIP_TO_LONG' | 'FLIP_TO_SHORT' | 'HOLD';
@@ -6,77 +7,73 @@ export interface StrategyDecision {
     price: number;
     stopLossPrice?: number;
     takeProfitPrice?: number;
+    impulseCandle?: Candle;
     reason?: string;
     indicators?: {
         isBullish: boolean;
-        lwti: number | null;
         volStatus: string;
     };
 }
 
 /**
- * StrategyEngine - Optimized for Larry Williams Donchian Strategy.
+ * StrategyEngine - Optimized Quantitative Strategy.
  */
 export class StrategyEngine {
+    constructor(private readonly rewardToRiskRatio: number = 2.5) { }
+
     /**
      * Evaluates the current market state based on:
-     * 1. Donchian Breakout (96)
-     * 2. LWTI (25,20) > 50 or < 50
-     * 3. Candle Color (Bullish/Bearish)
-     * 4. Volume > SMA(30)
+     * 1. HTF Market Filter (1h)
+     * 2. 15m Compression Filter
+     * 3. 15m Impulse Condition (BB/ATR/Volume)
+     * 4. Trend Strength (ADX)
      */
     evaluate(context: StrategyContext): StrategyDecision {
         const { currentCandle, indicators, position } = context;
-        const { donchian, lwti, volume } = indicators;
+        const { atr, bb, adx, volSMA, htfTradable, isCompression, impulse, htfTrend } = indicators;
 
-        // Condition 1: Candle Color
-        const isBullish = currentCandle.close > currentCandle.open;
-        const isBearish = currentCandle.close < currentCandle.open;
-
-        // Condition 2: LWTI Confluence
-        const lwtiLong = lwti !== null && lwti > 50;
-        const lwtiShort = lwti !== null && lwti < 50;
-
-        // Condition 3: Volume Spike (Above average)
-        const highVolume = volume.isSpiked || false; // Using isSpiked which now maps to isHighVolume
-
-        // Rule: Entry on breakout + color + lwti + vol
-        let longSignal = currentCandle.close >= donchian.upper && isBullish && lwtiLong && highVolume;
-        let shortSignal = currentCandle.close <= donchian.lower && isBearish && lwtiShort && highVolume;
-
-        // Condition 4: Support & Resistance Filters
-        if (indicators.nearestLevels) {
-            const { resistance, support } = indicators.nearestLevels;
-            const avoidanceDist = 0.003; // Default 0.3% - we can get this from config via context if we pass it
-
-            if (longSignal && resistance) {
-                const distToRes = (resistance - currentCandle.close) / currentCandle.close;
-                if (distToRes < avoidanceDist) {
-                    longSignal = false; // Blocked by resistance
-                }
-            }
-
-            if (shortSignal && support) {
-                const distToSup = (currentCandle.close - support) / currentCandle.close;
-                if (distToSup < avoidanceDist) {
-                    shortSignal = false; // Blocked by support
-                }
-            }
-        }
-
-        // Handle Exit logic for existing position (Dynamic SL is handled by Engine loop, but we decide FLIP here)
-        if (position) {
-            if (position.side === 'LONG') {
-                if (shortSignal) return this.createDecision('FLIP_TO_SHORT', context);
-
-                // Manual SL/TP triggers are handled by BacktestEngine efficiently
-            } else {
-                if (longSignal) return this.createDecision('FLIP_TO_LONG', context);
-            }
+        // Ensure we have enough data
+        if (!atr || !bb || !adx || !volSMA) {
             return { action: 'HOLD', timestamp: currentCandle.timestamp, price: currentCandle.close };
         }
 
-        // New Entries
+        /**
+         * STRICT EVALUATION ORDER:
+         * 1. Check frequency constraint
+         * 2. HTF Filter (1h)
+         * 3. Compression Filter (15m)
+         * 4. Impulse Validation
+         * 5. Exit Management
+         */
+
+        // 1. HTF Filter (1h)
+        const canTradeHTF = htfTradable;
+        const trendAllowsLong = htfTrend.trend === 'UP';
+        const trendAllowsShort = htfTrend.trend === 'DOWN';
+
+        // 2. Compression Check (15m)
+        const isSqueezed = isCompression;
+
+        // 3. Impulse Validation (15m Breakout)
+        // Entry ONLY if HTF permits, the directional trend does not contradict, and the market is not compressed.
+        const longSignal = !position && canTradeHTF && trendAllowsLong && !isSqueezed && impulse === ImpulsePhase.LONG;
+        const shortSignal = !position && canTradeHTF && trendAllowsShort && !isSqueezed && impulse === ImpulsePhase.SHORT;
+
+        // 4. Exit Management
+        if (position) {
+            const oppositeImpulseLong = !isSqueezed && impulse === ImpulsePhase.SHORT && trendAllowsShort;
+            const oppositeImpulseShort = !isSqueezed && impulse === ImpulsePhase.LONG && trendAllowsLong;
+            const longRegimeBroken = htfTrend.trend === 'DOWN' && currentCandle.close < bb.middle;
+            const shortRegimeBroken = htfTrend.trend === 'UP' && currentCandle.close > bb.middle;
+
+            if (position.side === 'LONG' && (oppositeImpulseLong || longRegimeBroken)) {
+                return { action: 'CLOSE', timestamp: currentCandle.timestamp, price: currentCandle.close, reason: 'EXIT_BB_OR_TREND' };
+            }
+            if (position.side === 'SHORT' && (oppositeImpulseShort || shortRegimeBroken)) {
+                return { action: 'CLOSE', timestamp: currentCandle.timestamp, price: currentCandle.close, reason: 'EXIT_BB_OR_TREND' };
+            }
+        }
+
         if (longSignal) return this.createDecision('OPEN_LONG', context);
         if (shortSignal) return this.createDecision('OPEN_SHORT', context);
 
@@ -85,20 +82,18 @@ export class StrategyEngine {
 
     private createDecision(action: StrategyDecision['action'], context: StrategyContext): StrategyDecision {
         const { currentCandle, indicators } = context;
-        const { donchian } = indicators;
         const entryPrice = currentCandle.close;
+        const { atr } = indicators;
 
         let sl = 0;
         let tp = 0;
 
-        if (action.includes('LONG')) {
-            sl = donchian.middle;
-            const risk = entryPrice - sl;
-            tp = entryPrice + (risk * 2);
-        } else if (action.includes('SHORT')) {
-            sl = donchian.middle;
-            const risk = sl - entryPrice;
-            tp = entryPrice - (risk * 2);
+        // Use the same robust logic as the engine for initial estimate
+        if (atr) {
+            const side = action.includes('LONG') ? 'LONG' : 'SHORT';
+            const risk = calculateRiskLevels(entryPrice, side, currentCandle, atr, this.rewardToRiskRatio);
+            sl = risk.stopLoss;
+            tp = risk.takeProfit;
         }
 
         return {
@@ -107,10 +102,10 @@ export class StrategyEngine {
             price: entryPrice,
             stopLossPrice: sl,
             takeProfitPrice: tp,
-            reason: action.includes('FLIP') ? 'REVERSE' : 'BREAKOUT_LARRY',
+            impulseCandle: currentCandle,
+            reason: action.includes('FLIP') ? 'REVERSE' : 'IMPULSE_BREAKOUT',
             indicators: {
                 isBullish: currentCandle.close > currentCandle.open,
-                lwti: indicators.lwti,
                 volStatus: indicators.volume.isSpiked ? 'High' : 'Normal'
             }
         };
